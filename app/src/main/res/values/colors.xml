@@ -1,12 +1,14 @@
 <resources>
-    <color name="sheet_hi">#E6EAF1</color>
-    <color name="sheet_lo">#CBD1DC</color>
-    <color name="face_hi">#FFFFFF</color>
-    <color name="face_lo">#F6F8FC</color>
-    <color name="aux_hi">#C9CFDA</color>
-    <color name="aux_lo">#B8BFCC</color>
-    <color name="go_hi">#246BEC</color>
-    <color name="go_lo">#1956C8</color>
-    <color name="ink">#151A23</color>
-    <color name="rim">#95FFFFFF</color>
+    <color name="sheet_hi">#FF2B2437</color>
+    <color name="sheet_lo">#FF15121C</color>
+    <color name="face">#40FFFFFF</color>
+    <color name="aux">#33FFFFFF</color>
+    <color name="pill">#55FFFFFF</color>
+    <color name="shift_on">#FFF2F2F7</color>
+    <color name="go_hi">#FF2F7BF5</color>
+    <color name="go_lo">#FF1956C8</color>
+    <color name="ink">#FFF2F2F7</color>
+    <color name="ink_dark">#FF1C1C1E</color>
+    <color name="bar">#26FFFFFF</color>
+    <color name="bar_sel">#33FFFFFF</color>
 </resources>
