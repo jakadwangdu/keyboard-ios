@@ -1,0 +1,12 @@
+<resources>
+    <color name="sheet_hi">#343944</color>
+    <color name="sheet_lo">#20242D</color>
+    <color name="face_hi">#565C68</color>
+    <color name="face_lo">#434853</color>
+    <color name="aux_hi">#414753</color>
+    <color name="aux_lo">#343943</color>
+    <color name="go_hi">#2865CD</color>
+    <color name="go_lo">#194DA7</color>
+    <color name="ink">#FAFBFF</color>
+    <color name="rim">#32FFFFFF</color>
+</resources>

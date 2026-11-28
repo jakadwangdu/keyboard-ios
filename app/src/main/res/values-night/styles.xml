@@ -1,0 +1,5 @@
+<resources>
+    <style name="SetupTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/go_hi</item>
+    </style>
+</resources>
