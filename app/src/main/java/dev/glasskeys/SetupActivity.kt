@@ -60,6 +60,11 @@ class SetupActivity : Activity() {
         }
         setting("Key haptics", "haptics", true)
         setting("Key sounds", "sounds", false)
+        setting("Key preview bubbles", "preview", true)
+        setting("Double-space types a period", "dspace", true)
+        if (Build.VERSION.SDK_INT >= 31) {
+            setting("Frosted blur behind keyboard (experimental)", "blur", false)
+        }
         label("Try it here", 20f)
         box.addView(EditText(this).apply {
             hint = "Type a sentence or try an emoji…"
@@ -67,6 +72,6 @@ class SetupActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         })
-        label("GlassKeys stores these two preferences, not what you type.", 14f)
+        label("GlassKeys stores these settings and your 24 most recent emoji on this device. It never stores what you type.", 14f)
     }
 }

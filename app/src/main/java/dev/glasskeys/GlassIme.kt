@@ -1,12 +1,11 @@
 package dev.glasskeys
 
-import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.icu.text.BreakIterator
 import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -22,16 +21,27 @@ import java.util.Locale
 
 class GlassIme : InputMethodService() {
     private enum class Page { ABC, NUM, SYM, EMOJI }
-    private enum class Tone { KEY, AUX, PILL, ACTIVE, SHIFT, FLAT }
 
+    private lateinit var root: FrameLayout
     private lateinit var board: LinearLayout
+    private lateinit var bubble: BubbleView
+
+    private val queue = KeyQueue()
+    private val letterKeys = ArrayList<Pair<GlassKeyView, Char>>()
+    private var shiftKey: GlassKeyView? = null
+    private var bubbleOwner: GlassKeyView? = null
+
     private var page = Page.ABC
     private var shifted = false
     private var locked = false
     private var lastShift = 0L
-    private var category = 0
+    private var lastSpace = 0L
+    private var category = 1
     private var haptics = true
     private var sounds = false
+    private var previewOn = true
+    private var doubleSpace = true
+    private var blurOn = false
     private var barOn = true
     private var popup: PopupWindow? = null
     private var voice: Pair<String, InputMethodSubtype>? = null
@@ -39,16 +49,14 @@ class GlassIme : InputMethodService() {
     private var barCells = arrayOfNulls<TextView>(3)
     private var barCommit = arrayOf("", "", "")
 
+    private val glyphPaint = Paint()
+    private val emojiCache = HashMap<Int, List<String>>()
+    private val audio by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
+
     private val accents = mapOf(
         'a' to "à á â ä æ ã å", 'c' to "ç č", 'e' to "è é ê ë ē",
         'i' to "ì í î ï", 'n' to "ñ ń", 'o' to "ò ó ô ö œ õ ø",
         's' to "ß š", 'u' to "ù ú û ü", 'y' to "ý ÿ", 'z' to "ž ź"
-    )
-    private val emoji = listOf(
-        "Faces" to "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😍 🥰 😎",
-        "Hands" to "👍 👎 👋 🤚 ✋ 👌 ✌️ 🤞 🤟 🤘 👏 🙌 🫶 🙏 💪 👍🏽",
-        "Life"  to "🐶 🐱 🦊 🐼 🌻 🌈 ☀️ 🌙 🍎 🍕 ☕ 🎂 ⚽ 🎮 🎵 🚀",
-        "Love"  to "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💕 💯 ⭐ ✨ 🎉 🔥 ✅ 🌍"
     )
 
     // Small built-in word list (most common first). Nothing is learned or stored.
@@ -60,7 +68,7 @@ class GlassIme : InputMethodService() {
         "two how our work first well way even new want because any these give day most us " +
         "hello hey hi thanks thank please sorry yes yeah okay ok sure maybe today tomorrow tonight " +
         "yesterday morning evening night week weekend home house office school class friend friends " +
-        "family mom dad love like great awesome amazing happy sad tired hungry busy free ready late " +
+        "family mom dad love great awesome amazing happy sad tired hungry busy free ready late " +
         "early soon later again always never sometimes really very much more many little big small " +
         "long short high low right left next last before during while where why whatever whenever " +
         "should shall might must need needs needed going gonna wanna coming called calling call " +
@@ -69,33 +77,32 @@ class GlassIme : InputMethodService() {
         "writing wrote send sent sending receive received tell told talk talking speak said says " +
         "feel feeling felt hope hoping wish wishing believe understand remember forget forgot " +
         "keep kept bring brought find found try trying tried start started stop stopped help helped " +
-        "figma figment figure figured file files find finally fine fight " +
+        "figma figment figure figured file files finally fine fight " +
         "about above across actually already although another anyone anything around away " +
-        "because become been being below between both bring can't couldn't didn't doesn't don't " +
+        "become been being below between both can't couldn't didn't doesn't don't " +
         "enough everyone everything exactly better best perfect possible probably problem question " +
-        "answer idea plan project work working worked job money pay paid cost price buy bought " +
-        "app apple android keyboard phone photo picture video link page online"
+        "answer idea plan project working worked job money pay paid cost price buy bought " +
+        "app apple android keyboard photo picture video link page online"
     ).split(" ").distinct()
 
     private val handler = Handler(Looper.getMainLooper())
-    private var holdingDelete = false
-    private val repeatDelete = object : Runnable {
-        override fun run() {
-            if (!holdingDelete) return
-            eraseOne()
-            handler.postDelayed(this, 65L)
-        }
+    private val barRefresh = Runnable { syncCaps(); refreshBar() }
+
+    private fun scheduleBar() {
+        handler.removeCallbacks(barRefresh)
+        handler.postDelayed(barRefresh, 30L)
     }
 
-    private fun stopRepeat() {
-        holdingDelete = false
-        handler.removeCallbacks(repeatDelete)
+    private fun cleanUpTouches() {
+        popup?.dismiss()
+        if (::bubble.isInitialized) bubble.hide()
+        bubbleOwner = null
     }
-    private fun cleanUpTouches() { stopRepeat(); popup?.dismiss() }
     private fun dp(n: Int) = (n * resources.displayMetrics.density + 0.5f).toInt()
     private val landscape get() =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     private fun manager() = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+    private fun prefs() = getSharedPreferences("options", MODE_PRIVATE)
 
     override fun onEvaluateFullscreenMode() = false
 
@@ -104,6 +111,7 @@ class GlassIme : InputMethodService() {
         board = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            isMotionEventSplittingEnabled = true
             setPadding(dp(3), dp(6), dp(3), dp(2))
             if (Build.VERSION.SDK_INT >= 30) {
                 setOnApplyWindowInsetsListener { v, w ->
@@ -113,8 +121,14 @@ class GlassIme : InputMethodService() {
                 }
             }
         }
+        bubble = BubbleView(this)
+        root = FrameLayout(this).apply {
+            isMotionEventSplittingEnabled = true
+            addView(board, FrameLayout.LayoutParams(-1, -2))
+            addView(bubble, FrameLayout.LayoutParams(-1, -1))
+        }
         render()
-        return board
+        return root
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
@@ -125,13 +139,16 @@ class GlassIme : InputMethodService() {
                 InputType.TYPE_CLASS_DATETIME -> Page.NUM
                 else -> Page.ABC
             }
-            locked = false; category = 0
+            locked = false; category = 1
         }
-        lastShift = 0L
+        lastShift = 0L; lastSpace = 0L
         if (!locked) shifted = wantsCaps()
-        val prefs = getSharedPreferences("options", MODE_PRIVATE)
-        haptics = prefs.getBoolean("haptics", true)
-        sounds = prefs.getBoolean("sounds", false)
+        val p = prefs()
+        haptics = p.getBoolean("haptics", true)
+        sounds = p.getBoolean("sounds", false)
+        previewOn = p.getBoolean("preview", true)
+        doubleSpace = p.getBoolean("dspace", true)
+        blurOn = setBlur(p.getBoolean("blur", false))
         voice = findVoice(info.inputType)
         barOn = suggestionsAllowed(info.inputType)
         render()
@@ -143,7 +160,7 @@ class GlassIme : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
             candidatesStart, candidatesEnd)
-        refreshBar()
+        scheduleBar()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -151,7 +168,29 @@ class GlassIme : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
     override fun onWindowHidden() { cleanUpTouches(); super.onWindowHidden() }
-    override fun onDestroy() { cleanUpTouches(); super.onDestroy() }
+    override fun onDestroy() {
+        cleanUpTouches()
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    /** Experimental: asks Android 12+ to blur what is behind the keyboard window. Falls back silently. */
+    private fun setBlur(on: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return false
+        return try {
+            val w = window?.window
+            val wm = getSystemService(WindowManager::class.java)
+            if (w != null && on && wm.isCrossWindowBlurEnabled) {
+                w.setBackgroundBlurRadius(dp(36))
+                true
+            } else {
+                w?.setBackgroundBlurRadius(0)
+                false
+            }
+        } catch (t: Throwable) {
+            false
+        }
+    }
 
     private fun gradient(top: Int, bottom: Int, radius: Int) =
         GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -163,6 +202,7 @@ class GlassIme : InputMethodService() {
         val r = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             isBaselineAligned = false
+            isMotionEventSplittingEnabled = true
             gravity = Gravity.CENTER_VERTICAL
         }
         board.addView(r, -1, dp(height))
@@ -173,66 +213,65 @@ class GlassIme : InputMethodService() {
         row.addView(Space(this), LinearLayout.LayoutParams(0, 1, weight))
     }
 
+    // ---------- key factory and press feedback ----------
+
     private fun key(
         row: LinearLayout, label: String, weight: Float = 1f, tone: Tone = Tone.KEY,
-        icon: Int = 0, sp: Float = 22f, say: String = label, press: () -> Unit
-    ): View {
-        val ink = when (tone) {
-            Tone.ACTIVE -> Color.WHITE
-            Tone.SHIFT -> getColor(R.color.ink_dark)
-            else -> getColor(R.color.ink)
-        }
-        val v: View = if (icon != 0) ImageView(this).apply {
-            setImageResource(icon)
-            imageTintList = ColorStateList.valueOf(ink)
-            scaleType = ImageView.ScaleType.CENTER
-        } else TextView(this).apply {
-            text = label; textSize = sp; setTextColor(ink)
-            gravity = Gravity.CENTER; includeFontPadding = false
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-        }
-
-        val ripple = ColorStateList.valueOf(0x40FFFFFF)
-        v.background = if (tone == Tone.FLAT) {
-            RippleDrawable(ripple, null, GradientDrawable().apply {
-                setColor(Color.WHITE); cornerRadius = dp(100).toFloat()
-            })
-        } else {
-            val fill = when (tone) {
-                Tone.ACTIVE -> R.color.go_hi
-                Tone.SHIFT -> R.color.shift_on
-                Tone.PILL -> R.color.pill
-                Tone.AUX -> R.color.aux
-                else -> R.color.face
-            }
-            val radius = if (tone == Tone.PILL || tone == Tone.ACTIVE) 100 else 8
-            val face = GradientDrawable().apply {
-                setColor(getColor(fill)); cornerRadius = dp(radius).toFloat()
-            }
-            RippleDrawable(ripple, face, null)
-        }
-        v.elevation = 0f
-        v.isFocusable = true
-        v.isSoundEffectsEnabled = sounds
-        v.isHapticFeedbackEnabled = haptics
+        icon: Int = 0, sp: Float = 22f, say: String = label, preview: Boolean = false,
+        deferred: Boolean = false, scrollable: Boolean = false, inset: Int = -1,
+        press: (() -> Unit)? = null
+    ): GlassKeyView {
+        val v = GlassKeyView(this)
+        v.tone = tone
+        if (icon != 0) v.icon = getDrawable(icon) else v.label = label
+        v.textSp = sp
+        v.insetX = dp(if (inset >= 0) inset else 3).toFloat()
+        v.insetY = dp(if (inset >= 0) inset else if (landscape) 3 else 5).toFloat()
+        v.preview = preview
+        v.deferred = deferred
+        v.scrollable = scrollable
+        v.queue = queue
+        v.action = press
         v.contentDescription = say
-        v.setOnClickListener {
-            if (haptics) it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            press()
-        }
-        val vm = if (landscape) 3 else 5
-        row.addView(v, LinearLayout.LayoutParams(0, -1, weight).apply {
-            setMargins(dp(3), dp(vm), dp(3), dp(vm))
-        })
+        v.onDown = { k -> feedback(k) }
+        v.onUp = { k -> hidePreview(k) }
+        row.addView(v, LinearLayout.LayoutParams(0, -1, weight))
         return v
+    }
+
+    private fun feedback(k: GlassKeyView) {
+        if (haptics) k.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (sounds) audio.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD)
+        if (previewOn && k.preview && k.label.isNotEmpty()) showPreview(k)
+    }
+
+    private fun showPreview(k: GlassKeyView) {
+        val a = IntArray(2)
+        val b = IntArray(2)
+        k.getLocationInWindow(a)
+        bubble.getLocationInWindow(b)
+        val l = (a[0] - b[0]).toFloat()
+        val t = (a[1] - b[1]).toFloat()
+        bubble.show(k.label, l + k.insetX, t + k.insetY,
+            l + k.width - k.insetX, t + k.height - k.insetY)
+        bubbleOwner = k
+    }
+
+    private fun hidePreview(k: GlassKeyView) {
+        if (bubbleOwner === k) {
+            bubble.hide()
+            bubbleOwner = null
+        }
     }
 
     private fun render() {
         if (!::board.isInitialized) return
         cleanUpTouches()
         board.removeAllViews()
+        letterKeys.clear()
+        shiftKey = null
         barCells = arrayOfNulls(3)
-        board.background = gradient(R.color.sheet_hi, R.color.sheet_lo, 0)
+        board.background = BackdropDrawable().apply { alpha = if (blurOn) 200 else 255 }
         if (page == Page.ABC && barOn) suggestionBar()
         when (page) {
             Page.ABC -> letters()
@@ -243,10 +282,13 @@ class GlassIme : InputMethodService() {
         footer()
     }
 
+    // Page changes rebuild the views, so they run after the current touch has finished.
     private fun go(p: Page) {
-        lastShift = 0L; page = p
-        if (p == Page.ABC && !locked) shifted = wantsCaps()
-        render()
+        handler.post {
+            lastShift = 0L; lastSpace = 0L; page = p
+            if (p == Page.ABC && !locked) shifted = wantsCaps()
+            render()
+        }
     }
 
     // ---------- suggestion bar ----------
@@ -341,30 +383,46 @@ class GlassIme : InputMethodService() {
         if (w.isNotEmpty()) ic.deleteSurroundingText(w.length, 0)
         ic.commitText("$s ", 1)
         ic.endBatchEdit()
-        lastShift = 0L
+        lastShift = 0L; lastSpace = 0L
         syncCaps()
         refreshBar()
     }
 
     // ---------- key pages ----------
 
+    /** Updates letter labels and the shift key in place, so a rolling fast typist's fingers are never cancelled. */
+    private fun applyCase() {
+        val up = shifted || locked
+        for ((v, c) in letterKeys) {
+            v.label = if (up) c.uppercaseChar().toString() else c.toString()
+        }
+        shiftKey?.let {
+            it.tone = if (up) Tone.SHIFT else Tone.AUX
+            it.icon = getDrawable(if (locked) R.drawable.ic_lock else R.drawable.ic_shift)
+            it.contentDescription =
+                if (locked) "Caps lock on" else if (shifted) "Shift on" else "Shift"
+        }
+    }
+
     private fun letters() {
         fun add(r: LinearLayout, chars: String) {
+            val up = shifted || locked
             for (c in chars) {
-                val s = if (shifted || locked) c.uppercaseChar().toString() else c.toString()
-                val v = key(r, s) { write(s) }
+                val v = key(r, if (up) c.uppercaseChar().toString() else c.toString(),
+                    preview = true, deferred = accents.containsKey(c))
+                v.action = { write(v.label) }
                 accents[c]?.let { variants ->
-                    v.setOnLongClickListener { showAccents(it, variants); true }
+                    v.longPress = { showAccents(v, variants); true }
                 }
+                letterKeys.add(v to c)
             }
         }
         add(row(), "qwertyuiop")
         val middle = row()
         gap(middle, 0.5f); add(middle, "asdfghjkl"); gap(middle, 0.5f)
         val r = row()
-        key(r, "Shift", 1.5f, if (shifted || locked) Tone.SHIFT else Tone.AUX,
-            if (locked) R.drawable.ic_lock else R.drawable.ic_shift,
-            say = if (locked) "Caps lock on" else if (shifted) "Shift on" else "Shift") {
+        val sk = key(r, "Shift", 1.5f, Tone.AUX, R.drawable.ic_shift, say = "Shift")
+        sk.action = {
             val now = SystemClock.uptimeMillis()
             when {
                 locked -> { locked = false; shifted = false; lastShift = 0L }
@@ -373,9 +431,12 @@ class GlassIme : InputMethodService() {
                 }
                 else -> { shifted = !shifted; lastShift = now }
             }
-            render()
+            applyCase()
         }
-        add(r, "zxcvbnm"); deleteKey(r, 1.5f)
+        shiftKey = sk
+        add(r, "zxcvbnm")
+        deleteKey(r, 1.5f)
+        applyCase()
     }
 
     private fun symbols() {
@@ -384,13 +445,13 @@ class GlassIme : InputMethodService() {
         val mid = if (more) "_\\|~<>€£¥•" else "-/:;()\$&@\""
         for (chars in listOf(top, mid)) {
             val r = row()
-            for (c in chars) key(r, c.toString()) { write(c.toString()) }
+            for (c in chars) key(r, c.toString(), preview = true) { write(c.toString()) }
         }
         val r = row()
         key(r, if (more) "123" else "#+=", 1.5f, Tone.AUX, sp = 16f) {
             go(if (more) Page.NUM else Page.SYM)
         }
-        for (c in ".,?!'") key(r, c.toString()) { write(c.toString()) }
+        for (c in ".,?!'") key(r, c.toString(), preview = true) { write(c.toString()) }
         deleteKey(r, 1.5f)
     }
 
@@ -409,39 +470,89 @@ class GlassIme : InputMethodService() {
                 else -> null
             }
             if (extra != null) {
-                key(r, extra) { write(extra) }; key(r, ".") { write(".") }
+                key(r, extra, preview = true) { write(extra) }
+                key(r, ".", preview = true) { write(".") }
             }
         }
         key(r, "space", 5f, Tone.PILL, sp = 16f, say = "Space") { write(" ") }
         enterKey(r, 2.5f)
     }
 
+    // ---------- emoji ----------
+
+    private fun emojiFor(i: Int): List<String> {
+        if (i == 0) return recents()
+        return emojiCache.getOrPut(i) {
+            Emoji.groups[i].third.split(" ").filter { it.isNotEmpty() && glyphPaint.hasGlyph(it) }
+        }
+    }
+
+    private fun recents(): List<String> =
+        (prefs().getString("recent", "") ?: "").split(" ").filter { it.isNotEmpty() }
+
+    private fun addRecent(s: String) {
+        val list = ArrayList(recents())
+        list.remove(s)
+        list.add(0, s)
+        prefs().edit().putString("recent", list.take(24).joinToString(" ")).apply()
+    }
+
     private fun emojis() {
-        val tabs = row()
-        emoji.forEachIndexed { i, group ->
-            key(tabs, group.first, tone = if (i == category) Tone.SHIFT else Tone.AUX,
-                sp = 15f) { category = i; render() }
+        val tabs = row(if (landscape) 32 else 42)
+        Emoji.groups.forEachIndexed { i, g ->
+            val icon = if (glyphPaint.hasGlyph(g.second)) g.second else g.first.take(1)
+            key(tabs, icon, tone = if (i == category) Tone.PILL else Tone.FLAT,
+                sp = 18f, say = g.first, inset = 2) {
+                handler.post { category = i; render() }
+            }
         }
-        for (cells in emoji[category].second.split(" ").chunked(8)) {
-            val r = row()
-            for (s in cells) key(r, s, sp = 24f) { write(s) }
+        val list = emojiFor(category)
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isMotionEventSplittingEnabled = true
         }
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (list.isEmpty()) {
+            grid.addView(TextView(this).apply {
+                text = "Emoji you use will appear here"
+                setTextColor(getColor(R.color.ink)); alpha = 0.6f
+                gravity = Gravity.CENTER; textSize = 14f
+            }, LinearLayout.LayoutParams(-1, dp(80)))
+        }
+        for (cells in list.chunked(8)) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                isMotionEventSplittingEnabled = true
+            }
+            grid.addView(r, LinearLayout.LayoutParams(-1, dp(46)))
+            for (s in cells) {
+                key(r, s, tone = Tone.FLAT, sp = 26f, scrollable = true, inset = 1) {
+                    addRecent(s); write(s)
+                }
+            }
+            for (n in cells.size until 8) gap(r, 1f)
+        }
+        scroll.addView(grid, ViewGroup.LayoutParams(-1, -2))
+        board.addView(scroll, LinearLayout.LayoutParams(-1, dp(if (landscape) 96 else 156)))
+
         val r = row()
         key(r, "ABC", 1.5f, Tone.PILL, sp = 16f) { go(Page.ABC) }
         key(r, "space", 4f, Tone.PILL, sp = 16f, say = "Space") { write(" ") }
-        deleteKey(r, 1.5f); enterKey(r, 2f)
+        deleteKey(r, 1.5f)
+        enterKey(r, 2f)
     }
 
     private fun footer() {
         val r = row(if (landscape) 30 else 40)
         gap(r, 0.3f)
-        key(r, "Choose keyboard", 1.2f, Tone.FLAT, R.drawable.ic_globe) {
+        key(r, "Choose keyboard", 1.2f, Tone.FLAT, R.drawable.ic_globe, inset = 2) {
             manager().showInputMethodPicker()
         }
         gap(r, 7f)
         val target = voice
         if (Build.VERSION.SDK_INT >= 28 && target != null) {
-            key(r, "Use voice keyboard", 1.2f, Tone.FLAT, R.drawable.ic_mic) {
+            key(r, "Use voice keyboard", 1.2f, Tone.FLAT, R.drawable.ic_mic, inset = 2) {
                 switchInputMethod(target.first, target.second)
             }
         } else {
@@ -471,10 +582,11 @@ class GlassIme : InputMethodService() {
 
     private fun showAccents(anchor: View, variants: String) {
         popup?.dismiss()
+        bubble.hide()
         val items = variants.split(" ").map {
             if (shifted || locked) it.uppercase(Locale.ROOT) else it
         }
-        val bar = LinearLayout(this)
+        val bar = LinearLayout(this).apply { isMotionEventSplittingEnabled = true }
         val width = minOf(dp(42) * items.size, board.width)
         val p = PopupWindow(bar, width, dp(50), false).apply {
             setBackgroundDrawable(gradient(R.color.sheet_hi, R.color.sheet_lo, 12))
@@ -488,6 +600,8 @@ class GlassIme : InputMethodService() {
         p.showAsDropDown(anchor, (anchor.width - width) / 2, -anchor.height - p.height)
     }
 
+    // ---------- text output ----------
+
     private fun wantsCaps(): Boolean {
         val t = currentInputEditorInfo?.inputType ?: return false
         if ((t and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
@@ -497,17 +611,45 @@ class GlassIme : InputMethodService() {
     private fun syncCaps() {
         if (page != Page.ABC || locked) return
         val next = wantsCaps()
-        if (shifted != next) { shifted = next; render() }
+        if (shifted != next) { shifted = next; applyCase() }
     }
 
     private fun write(s: String) {
         val ic = currentInputConnection ?: return
+        val now = SystemClock.uptimeMillis()
+        // Double-space becomes ". " after a word, like iOS.
+        if (s == " " && doubleSpace && page == Page.ABC && lastSpace != 0L && now - lastSpace < 450L) {
+            val before = ic.getTextBeforeCursor(2, 0)?.toString()
+            if (before != null && before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()) {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(1, 0)
+                ic.commitText(". ", 1)
+                ic.endBatchEdit()
+                lastSpace = 0L
+                afterCommit(". ")
+                return
+            }
+        }
+        lastSpace = if (s == " ") now else 0L
         lastShift = 0L
-        if (ic.commitText(s, 1)) { syncCaps(); refreshBar() }
+        if (ic.commitText(s, 1)) afterCommit(s)
+    }
+
+    // Avoids a round-trip to the app after plain letters; only punctuation/space can change auto-caps.
+    private fun afterCommit(s: String) {
+        if (page == Page.ABC) {
+            if (s.length == 1 && s[0].isLetterOrDigit()) {
+                if (shifted && !locked) { shifted = false; applyCase() }
+            } else {
+                syncCaps()
+            }
+        }
+        scheduleBar()
     }
 
     private fun eraseOne() {
         val ic = currentInputConnection ?: return
+        lastSpace = 0L
         if (!ic.getSelectedText(0).isNullOrEmpty()) {
             ic.commitText("", 1)
             return
@@ -526,17 +668,9 @@ class GlassIme : InputMethodService() {
     }
 
     private fun deleteKey(r: LinearLayout, weight: Float) {
-        val v = key(r, "Backspace", weight, Tone.AUX, R.drawable.ic_delete) {
-            eraseOne(); syncCaps(); refreshBar()
-        }
-        v.setOnLongClickListener {
-            stopRepeat(); holdingDelete = true; repeatDelete.run(); true
-        }
-        v.setOnTouchListener { _, e ->
-            if (e.actionMasked == MotionEvent.ACTION_UP ||
-                e.actionMasked == MotionEvent.ACTION_CANCEL) stopRepeat()
-            false
-        }
+        val v = key(r, "Backspace", weight, Tone.AUX, R.drawable.ic_delete)
+        v.action = { eraseOne(); scheduleBar() }
+        v.repeating = true
     }
 
     private fun editorAction(): Pair<Int, String>? {
@@ -568,6 +702,7 @@ class GlassIme : InputMethodService() {
                     (t and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0) write("\n")
                 else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
             }
+            lastSpace = 0L
         }
     }
 }
